@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub Stars Tweaks
 // @namespace    https://github.com/
-// @version      1.3.0
+// @version      1.3.1
 // @description  GitHub stars page tweaks
 // @author       Ckrvxr
 // @license      Apache-2.0
@@ -9,8 +9,8 @@
 // @homepageURL  https://github.com/Ckrvxr/github-stars-tweaks
 // @match        https://github.com/*
 // @run-at       document-start
-// @downloadURL  https://update.greasyfork.org/scripts/603172/GitHub%20Stars%20Tweaks.user.js
-// @updateURL    https://update.greasyfork.org/scripts/603172/GitHub%20Stars%20Tweaks.meta.js
+// @downloadURL https://update.greasyfork.org/scripts/603172/GitHub%20Stars%20Tweaks.user.js
+// @updateURL https://update.greasyfork.org/scripts/603172/GitHub%20Stars%20Tweaks.meta.js
 // ==/UserScript==
 
 (() => {
@@ -585,6 +585,11 @@
   }
 
   let activeSearch = null;
+  let activeRequestGate = null;
+  let pausedMenuGate = null;
+  let pausedMenuDialog = null;
+  const replayedMenuButtons = new WeakSet();
+  const pendingMenuButtons = new WeakSet();
   const languagesByOwner = new Map();
 
   function populateLanguages(doc) {
@@ -621,8 +626,15 @@
     const root = route.kind === 'list' ? doc.querySelector('#user-list-repositories') :
       doc.querySelector('#user-starred-repos > .d-lg-flex > :is(.col-lg-9, .col-lg-12)');
     if (!root) throw new Error('GitHub repository list was not found');
-    const repositories = [...root.querySelectorAll(':scope > .col-12')].map(card => ({ key: repositoryKey(card), card }))
-      .filter(repository => repository.key);
+    const pageNonce = document.querySelector('meta[name="fetch-nonce"]')?.content;
+    const repositories = [...root.querySelectorAll(':scope > .col-12')].map(card => {
+      if (pageNonce) {
+        for (const fragment of card.querySelectorAll('include-fragment[data-nonce]')) {
+          fragment.setAttribute('data-nonce', pageNonce);
+        }
+      }
+      return { key: repositoryKey(card), card };
+    }).filter(repository => repository.key);
     const countNode = route.kind === 'all' ? doc.querySelector('#user-starred-repos .TableObject-item--primary') :
       [...doc.querySelectorAll('#user-profile-frame > div > .tmp-my-3 > .color-fg-muted')]
         .find(element => element.querySelector('.octicon-repo') || /\b[\d,]+\s+repositor(?:y|ies)\b/i.test(element.textContent));
@@ -766,6 +778,11 @@
 
   function stopPageActivity() {
     activeSearch?.abort();
+    activeRequestGate?.resumeRequests();
+    activeRequestGate = null;
+    pausedMenuGate?.resumeRequests();
+    pausedMenuGate = null;
+    pausedMenuDialog = null;
     stopStream();
     installMasonry(null);
   }
@@ -1083,7 +1100,25 @@
     let next = firstPage.next;
     let inFlight = null;
     let countError = null;
+    let requestsPaused = false;
+    const requestResumeWaiters = new Set();
     const visited = new Set([url]);
+
+    function resumeRequests() {
+      requestsPaused = false;
+      for (const resolve of requestResumeWaiters) resolve();
+      requestResumeWaiters.clear();
+    }
+    async function pauseRequests() {
+      requestsPaused = true;
+      if (inFlight) await inFlight.catch(() => {});
+    }
+    async function waitForRequestsToResume() {
+      while (requestsPaused && !signal.aborted) {
+        await new Promise(resolve => requestResumeWaiters.add(resolve));
+      }
+    }
+    signal.addEventListener('abort', resumeRequests, { once: true });
 
     const showCount = () => {
       if (!isActive()) return;
@@ -1092,8 +1127,10 @@
     };
     function scanNext() {
       if (inFlight) return inFlight;
-      const current = next;
       inFlight = (async () => {
+        await waitForRequestsToResume();
+        if (signal.aborted || !isActive()) return;
+        const current = next;
         try {
           if (visited.has(current)) throw new Error('GitHub returned a repeated page');
           const page = await fetchRepositoryPage(current, pageRoute, signal);
@@ -1139,6 +1176,8 @@
     if (signal.aborted || !isActive()) return null;
     return {
       firstBatch,
+      pauseRequests,
+      resumeRequests,
       getNext,
       retryCount,
       countInBackground,
@@ -1167,6 +1206,11 @@
 
     const apply = async () => {
       activeSearch?.abort();
+      activeRequestGate?.resumeRequests();
+      activeRequestGate = null;
+      pausedMenuGate?.resumeRequests();
+      pausedMenuGate = null;
+      pausedMenuDialog = null;
       stopStream();
       const controller = new AbortController();
       activeSearch = controller;
@@ -1211,6 +1255,7 @@
           },
         });
         if (!session || !isActive()) return;
+        activeRequestGate = session;
         replaceInitialResults(target, session.firstBatch);
         startStream(target, session.firstBatch.hasMore, session.getNext, session.retryCount);
         if (session.shouldCount) session.countInBackground();
@@ -1284,6 +1329,50 @@
     document.documentElement.classList.remove('gst-pending');
   }
 
+  // GitHub's fragment requests can be rejected when they race our paginated fetches
+  // with mismatched fetch nonces; let the native list menu load between our requests.
+  document.addEventListener('click', event => {
+    const button = event.target.closest('#user-profile-frame user-list-menu button[aria-haspopup="dialog"][aria-controls]');
+    if (!button) return;
+    if (replayedMenuButtons.has(button)) {
+      replayedMenuButtons.delete(button);
+      return;
+    }
+    const gate = activeRequestGate;
+    if (!gate) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (pendingMenuButtons.has(button) || pausedMenuGate) return;
+    pendingMenuButtons.add(button);
+    pausedMenuGate = gate;
+    gate.pauseRequests().then(() => {
+      if (!button.isConnected || activeRequestGate !== gate) {
+        gate.resumeRequests();
+        if (pausedMenuGate === gate) pausedMenuGate = null;
+        pendingMenuButtons.delete(button);
+        return;
+      }
+      replayedMenuButtons.add(button);
+      button.click();
+      pendingMenuButtons.delete(button);
+      const dialog = button.closest('user-list-menu')?.querySelector('dialog');
+      if (dialog?.open) pausedMenuDialog = dialog;
+      else {
+        gate.resumeRequests();
+        if (pausedMenuGate === gate) pausedMenuGate = null;
+      }
+    }).catch(() => {
+      gate.resumeRequests();
+      if (pausedMenuGate === gate) pausedMenuGate = null;
+      pendingMenuButtons.delete(button);
+    });
+  }, true);
+  document.addEventListener('close', event => {
+    if (event.target !== pausedMenuDialog || !pausedMenuGate) return;
+    pausedMenuGate.resumeRequests();
+    pausedMenuGate = null;
+    pausedMenuDialog = null;
+  }, true);
   document.addEventListener('click', event => {
     if (!document.body.classList.contains('gst-active')) return;
     const button = event.target.closest('#user-profile-frame user-list-menu button[aria-haspopup="dialog"][aria-controls]');
